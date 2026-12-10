@@ -132,8 +132,8 @@
   </section>
 
   <section>
-    <h2>Chromecast</h2>
-    <p class="muted">The TV will load <code id="displayUrl">…</code>. The Chromecast has to be able to reach this computer on your network.</p>
+    <h2>TV</h2>
+    <p class="muted">The TV will load <code id="displayUrl">…</code>. It has to be able to reach this computer on your network.</p>
     <p class="muted" id="defaultTv"></p>
     <div class="row">
       <button id="scan">Scan for devices</button>
@@ -142,6 +142,21 @@
       <button id="castManual">Cast to IP</button>
     </div>
     <div id="devices"></div>
+
+    <h3 style="font-size:15px; margin:18px 0 6px">Fire TV</h3>
+    <p class="muted" style="margin-top:0">One-time setup on the Fire TV: <strong>Settings → My Fire TV → Developer options → ADB debugging: On</strong>.
+      If there is no Developer options, open <strong>Settings → My Fire TV → About</strong> and click the device name seven times.
+      The first time this box connects, the TV asks <em>Allow USB debugging?</em>: tick <em>Always allow from this computer</em> and press OK.
+      Also set <strong>Settings → Display &amp; Sounds → Screen Saver</strong> to Never so the taps stay up.</p>
+    <div class="row">
+      <button id="ftScan">Find Fire TVs</button>
+      <label>Fire TV IP <input type="text" id="ftHost" placeholder="192.168.1.30" style="width:140px"></label>
+      <button id="ftShow">Show tap list</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label><input type="checkbox" id="ftReturn"> Bring the taps back after 5 minutes on the Fire TV home screen</label>
+    </div>
+    <div id="ftDevices"></div>
     <div class="msg" id="castMsg"></div>
   </section>
 
@@ -430,12 +445,12 @@
   let defaultDevice = null;
   function deviceRow(d, isLast) {
     const isDefault = defaultDevice && defaultDevice.host === d.host;
-    return `<div class="device" data-host="${esc(d.host)}" data-port="${d.port || 8009}" data-name="${esc(d.name)}">
+    return `<div class="device" data-host="${esc(d.host)}" data-port="${d.port || 8009}" data-name="${esc(d.name)}" data-type="${d.type === 'firetv' ? 'firetv' : 'chromecast'}">
       <div><strong>${esc(d.name)}</strong> <span class="muted">${esc(d.model || '')} · ${esc(d.host)}</span>
         ${isDefault ? '<span class="pill">default TV</span>' : ''}${isLast ? ' <span class="pill">last used</span>' : ''}</div>
       <div class="row">
-        <button class="primary cast">Cast tap list</button>
-        <button class="stop">Stop</button>
+        <button class="primary cast">${d.type === 'firetv' ? 'Show tap list' : 'Cast tap list'}</button>
+        <button class="stop">${d.type === 'firetv' ? 'Home screen' : 'Stop'}</button>
         ${isDefault ? '' : '<button class="makeDefault">Make default</button>'}
       </div>
     </div>`;
@@ -465,33 +480,72 @@
     finally { $('scan').disabled = false; }
   });
 
-  async function cast(host, port, name) {
-    msg('castMsg', `Casting to ${name}…`);
+  async function cast(host, port, name, type = 'chromecast') {
+    const fire = type === 'firetv';
+    msg('castMsg', fire
+      ? `Connecting to ${name}… If the TV asks "Allow USB debugging?", tick Always allow and press OK.`
+      : `Casting to ${name}…`);
     try {
-      const r = await api('/api/cast', { method: 'POST', body: JSON.stringify({ host, port, name, force: !$('frame').checked }) });
-      if (r.loaded) msg('castMsg', `${name} is showing the tap list (${r.url}).`, 'ok');
+      const r = await api('/api/cast', { method: 'POST', body: JSON.stringify({ host, port, name, type, force: !$('frame').checked }) });
+      const who = r.name || name;
+      if (r.loaded) msg('castMsg', `${who} is showing the tap list${r.browser ? ` (in ${r.browser})` : ` (${r.url})`}.`, 'ok');
+      else if (fire) msg('castMsg', `Opened the page on ${who} in ${r.browser}, but never saw it load. Check that the Fire TV is on this Wi-Fi.`, 'err');
       else msg('castMsg', `Sent ${r.url} to ${name} ${r.attempts} times but never saw it load the page. Check that the TV is on and can reach this computer.`, 'err');
     } catch (err) { msg('castMsg', err.message, 'err'); }
   }
 
-  $('devices').addEventListener('click', async (e) => {
+  async function onDeviceClick(e) {
     const row = e.target.closest('.device'); if (!row) return;
-    const { host, port, name } = row.dataset;
-    if (e.target.classList.contains('cast')) await cast(host, port, name);
+    const { host, port, name, type } = row.dataset;
+    if (e.target.classList.contains('cast')) await cast(host, port, name, type);
     if (e.target.classList.contains('makeDefault')) {
       try {
-        const r = await api('/api/cast/default', { method: 'PUT', body: JSON.stringify({ host, port, name }) });
+        const r = await api('/api/cast/default', { method: 'PUT', body: JSON.stringify({ host, port, name, type }) });
         defaultDevice = r.device; renderDefault();
         row.querySelector('.makeDefault').remove();
         msg('castMsg', `${name} is now the default TV.`, 'ok');
       } catch (err) { msg('castMsg', err.message, 'err'); }
     }
     if (e.target.classList.contains('stop')) {
-      try { const r = await api('/api/cast/stop', { method: 'POST', body: JSON.stringify({ host, port }) });
-        msg('castMsg', r.stopped ? `Stopped casting on ${name}.` : `${name} was already idle.`, 'ok');
+      try { const r = await api('/api/cast/stop', { method: 'POST', body: JSON.stringify({ host, port, type }) });
+        msg('castMsg', type === 'firetv' ? `Sent ${name} to its home screen.` : r.stopped ? `Stopped casting on ${name}.` : `${name} was already idle.`, 'ok');
       } catch (err) { msg('castMsg', err.message, 'err'); }
     }
+  }
+  $('devices').addEventListener('click', onDeviceClick);
+  $('ftDevices').addEventListener('click', onDeviceClick);
+
+  // ---- Fire TV ----
+  $('ftScan').addEventListener('click', async () => {
+    $('ftScan').disabled = true; msg('castMsg', 'Looking for Fire TVs with ADB debugging on (about 10 seconds)…');
+    try {
+      const data = await api('/api/firetv/scan');
+      $('ftReturn').checked = data.returnHome;
+      if (!data.adb) {
+        msg('castMsg', 'adb is not installed on this box, so it cannot talk to a Fire TV. On a board, run deploy/install-pi.sh again.', 'err');
+      } else if (!data.devices.length) {
+        $('ftDevices').innerHTML = '';
+        msg('castMsg', 'No Fire TVs found. Check ADB debugging is on in its Developer options, or enter its IP (Settings → My Fire TV → About → Network).', 'err');
+      } else {
+        $('ftDevices').innerHTML = data.devices.map((d) => deviceRow(d, false)).join('');
+        msg('castMsg', `Found ${data.devices.length} device${data.devices.length === 1 ? '' : 's'} with ADB debugging on.`, 'ok');
+      }
+    } catch (err) { msg('castMsg', err.message, 'err'); }
+    finally { $('ftScan').disabled = false; }
   });
+  $('ftShow').addEventListener('click', () => {
+    const host = $('ftHost').value.trim();
+    if (!host) return msg('castMsg', 'Enter the Fire TV IP first.', 'err');
+    $('ftDevices').innerHTML = deviceRow({ host, name: `Fire TV at ${host}`, type: 'firetv' }, false);
+    cast(host, 5555, `Fire TV at ${host}`, 'firetv');
+  });
+  $('ftReturn').addEventListener('change', async () => {
+    try {
+      await api('/api/firetv/settings', { method: 'PUT', body: JSON.stringify({ returnHome: $('ftReturn').checked }) });
+      msg('castMsg', $('ftReturn').checked ? 'The taps will come back when the Fire TV sits on its home screen.' : 'The taps will stay off once someone leaves them.', 'ok');
+    } catch (err) { msg('castMsg', err.message, 'err'); }
+  });
+  api('/api/firetv/settings').then((d) => { $('ftReturn').checked = d.returnHome; }).catch(() => {});
 
   $('castManual').addEventListener('click', () => {
     const host = $('manualHost').value.trim();

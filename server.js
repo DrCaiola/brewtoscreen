@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BrewfatherClient, SAMPLE_BATCHES } from './lib/brewfather.js';
 import { discoverDevices, castUrl, stopCasting, deviceStatus } from './lib/cast.js';
+import { adbAvailable, scanFireTvs, connectFireTv, openOnFireTv, homeFireTv, fireTvActivity } from './lib/firetv.js';
 import { getScores, getTrivia, getTriviaCategories, LEAGUE_OPTIONS } from './lib/extras.js';
 import { Publisher, toSnapshot } from './lib/publish.js';
 import { scanForBoards, startProvision, currentJob } from './lib/provision.js';
@@ -361,7 +362,34 @@ app.get('/api/cast/status', wrap(async (req, res) => {
   res.json(await deviceStatus({ host, port: Number(req.query.port) || 8009 }));
 }));
 
-async function doCast({ host, port, name, force, reloadSeconds }) {
+const isFireTv = (d) => d?.type === 'firetv';
+
+// Fire TV: connect over ADB, open the tap list in a browser, and wait to see
+// the TV load the page.
+async function showOnFireTv({ host, name }, { approvalWaitMs = 60000 } = {}) {
+  const started = Date.now();
+  const info = await connectFireTv(host, {
+    approvalWaitMs,
+    onWaiting: () => console.log(`fire tv ${host}: waiting for "Allow USB debugging?" to be accepted on the TV`),
+  });
+  const { browser } = await openOnFireTv(host, displayUrl());
+  let loaded = false;
+  for (let i = 0; i < 20 && !loaded; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    loaded = (lastPageLoad.get(host) ?? 0) >= started;
+  }
+  // Prefer the TV's own name ("Dad's Fire TV Stick") over a generic label.
+  const generic = !name || name.startsWith('Fire TV at ');
+  const label = (generic ? info.name : name) || name || `Fire TV at ${host}`;
+  state.lastCast = { host, type: 'firetv', name: label, at: Date.now() };
+  await saveState();
+  console.log(`fire tv -> ${label}: opened in ${browser}, ${loaded ? 'loaded' : 'NOT confirmed'}`);
+  return { loaded, attempts: 1, url: displayUrl(), browser, name: label, model: info.model };
+}
+
+async function doCast(device, opts = {}) {
+  if (isFireTv(device)) return showOnFireTv(device, opts);
+  const { host, port, name, force, reloadSeconds } = device;
   const url = displayUrl();
   const castStarted = Date.now();
   const result = await castUrl({
@@ -388,9 +416,11 @@ app.post('/api/cast', wrap(async (req, res) => {
 app.get('/api/cast/default', (req, res) => res.json({ device: state.defaultDevice }));
 
 app.put('/api/cast/default', wrap(async (req, res) => {
-  const { host, port, name } = req.body ?? {};
+  const { host, port, name, type } = req.body ?? {};
   if (!host) return res.status(400).json({ error: 'host is required' });
-  state.defaultDevice = { host, port: Number(port) || 8009, name: name || host };
+  state.defaultDevice = type === 'firetv'
+    ? { type: 'firetv', host, name: name || `Fire TV at ${host}` }
+    : { host, port: Number(port) || 8009, name: name || host };
   await saveState();
   res.json({ ok: true, device: state.defaultDevice });
 }));
@@ -407,10 +437,52 @@ app.get('/go', wrap(async (req, res) => {
 }));
 
 app.post('/api/cast/stop', wrap(async (req, res) => {
-  const { host, port } = req.body ?? {};
+  const { host, port, type } = req.body ?? {};
   if (!host) return res.status(400).json({ error: 'host is required' });
+  if (type === 'firetv') {
+    await homeFireTv(host);
+    return res.json({ stopped: 1 });
+  }
   res.json(await stopCasting({ host, port: Number(port) || 8009 }));
 }));
+
+// Fire TV (over ADB). Scan finds devices with ADB debugging switched on.
+app.get('/api/firetv/scan', wrap(async (req, res) => {
+  const adb = await adbAvailable();
+  res.json({ adb, devices: adb ? await scanFireTvs() : [], returnHome: state.fireTvReturnHome !== false });
+}));
+
+app.get('/api/firetv/settings', (req, res) => res.json({ returnHome: state.fireTvReturnHome !== false }));
+
+app.put('/api/firetv/settings', wrap(async (req, res) => {
+  state.fireTvReturnHome = Boolean(req.body?.returnHome);
+  await saveState();
+  res.json({ ok: true, returnHome: state.fireTvReturnHome });
+}));
+
+// A Fire TV drops back to its home screen after sleeping, unlike a Chromecast
+// which keeps showing the page. When the default TV is a Fire TV that has sat
+// awake on its home screen for a few minutes, open the taps again. It never
+// interrupts another app (Netflix etc.) and never wakes a sleeping TV.
+const RETURN_AFTER_MS = 5 * 60 * 1000;
+let homeSince = null;
+async function fireTvWatch() {
+  const dev = state.defaultDevice;
+  if (!isFireTv(dev) || state.fireTvReturnHome === false) { homeSince = null; return; }
+  try {
+    const a = await fireTvActivity(dev.host);
+    if (!a || !a.awake || !a.onHome) { homeSince = null; return; }
+    homeSince ??= Date.now();
+    if (Date.now() - homeSince >= RETURN_AFTER_MS) {
+      homeSince = null;
+      console.log(`fire tv ${dev.host}: on the home screen for ${RETURN_AFTER_MS / 60000} min, bringing the taps back`);
+      await doCast(dev, { approvalWaitMs: 0 });
+    }
+  } catch (err) {
+    homeSince = null;
+    console.warn('fire tv watch:', err.message);
+  }
+}
 
 app.get('/api/health', (req, res) =>
   res.json({
@@ -436,26 +508,43 @@ app.listen(PORT, () => {
     publisher.schedule(snapshot, 15000);
   }
 
+  setInterval(fireTvWatch, 60_000).unref();
+
   if (/^(1|true|yes)$/i.test(process.env.CAST_ON_START ?? '')) {
     console.log('  CAST_ON_START is set, casting to the default TV in 5s...');
-    setTimeout(async () => {
-      try {
-        if (!state.defaultDevice) {
-          // No TV chosen yet: if there is exactly one screen on the network, use it.
-          const screens = (await discoverDevices({ timeoutMs: 5000 })).filter((d) => d.video);
-          if (screens.length === 1) {
-            state.defaultDevice = { host: screens[0].host, port: screens[0].port, name: screens[0].name };
-            await saveState();
-            console.log(`  Only one screen found, using it as the default TV: ${screens[0].name}`);
-          } else {
-            console.log(`  ${screens.length} screens found; pick one on the admin page.`);
-            return;
-          }
-        }
-        await doCast(state.defaultDevice);
-      } catch (err) {
-        console.error('cast on start failed:', err.message);
-      }
-    }, 5000);
+    setTimeout(castOnStart, 5000);
   }
 });
+
+// No TV chosen yet: if there is exactly one Chromecast with a screen, use it;
+// if there are none, use the one Fire TV with ADB debugging on. Keep looking
+// for a while, since the TV may still be booting too. A Fire TV gets ten
+// minutes for someone to accept the "Allow USB debugging?" prompt.
+async function castOnStart() {
+  for (let attempt = 0; attempt < 15; attempt++) {
+    try {
+      if (!state.defaultDevice) {
+        const screens = (await discoverDevices({ timeoutMs: 5000 })).filter((d) => d.video);
+        const fireTvs = screens.length === 0 && (await adbAvailable()) ? await scanFireTvs() : [];
+        if (screens.length === 1) {
+          state.defaultDevice = { host: screens[0].host, port: screens[0].port, name: screens[0].name };
+        } else if (screens.length === 0 && fireTvs.length === 1) {
+          state.defaultDevice = { type: 'firetv', host: fireTvs[0].host, name: fireTvs[0].name };
+        }
+        if (state.defaultDevice) {
+          await saveState();
+          console.log(`  Using ${state.defaultDevice.name} as the default TV.`);
+        } else {
+          console.log(`  Found ${screens.length} Chromecast screen(s) and ${fireTvs.length} Fire TV(s); pick one on the admin page. Looking again in 2 min.`);
+        }
+      }
+      if (state.defaultDevice) {
+        await doCast(state.defaultDevice, { approvalWaitMs: 10 * 60 * 1000 });
+        return;
+      }
+    } catch (err) {
+      console.error('cast on start failed:', err.message, '- trying again in 2 min.');
+    }
+    await new Promise((r) => setTimeout(r, 2 * 60 * 1000));
+  }
+}

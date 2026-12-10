@@ -2,8 +2,9 @@
 
 A tap list for homebrewers. It pulls your batches from
 [Brewfather](https://brewfather.app), lets you pick what's on tap, and puts
-the board on your TV through a Chromecast, with the same page available to
-anyone on your Wi-Fi. No screen mirroring, no retyping recipes.
+the board on your TV through a Chromecast or an Amazon Fire TV, with the same
+page available to anyone on your Wi-Fi. No screen mirroring, no retyping
+recipes.
 
 ![The board on a 1080p TV](docs/board.png)
 
@@ -19,8 +20,8 @@ anyone on your Wi-Fi. No screen mirroring, no retyping recipes.
   button, plus cast-on-boot for an always-on box.
 - Optional publishing of the tap list to a GitHub repo for a public website.
 
-It runs on anything with Node.js on the same network as the Chromecast: a
-laptop while you try it, a Raspberry Pi or Orange Pi for good.
+It runs on anything with Node.js on the same network as the TV: a laptop
+while you try it, a Raspberry Pi or Orange Pi for good.
 
 ## Try it in five minutes
 
@@ -197,10 +198,46 @@ it into power near the TV and wait a minute. The board's login needs
 passwordless sudo (DietPi's `dietpi`, Raspberry Pi OS's default user) or use
 `root`.
 
+## Using a Fire TV instead of a Chromecast
+
+A Fire TV Stick can't be cast to, but once its debugging switch is on, the
+board can tell it to open the tap list in its browser. It works with the same
+buttons as a Chromecast: cast-on-boot, the one-button page, and `/go`. It
+needs `adb` on the box running brewtoscreen; `deploy/install-pi.sh` installs
+it.
+
+One-time setup on the Fire TV, with its remote:
+
+1. **Settings → My Fire TV → Developer options → ADB debugging: On.** If
+   there is no Developer options, open **Settings → My Fire TV → About** and
+   click the device name seven times, then go back.
+2. **Settings → Display & Sounds → Screen Saver:** set it to start Never, so
+   the taps stay up.
+3. On the admin page, under **TV**, click **Find Fire TVs** (or type its IP,
+   from **Settings → My Fire TV → About → Network**) and press **Show tap
+   list**. The TV asks *Allow USB debugging?*: tick **Always allow from this
+   computer** and press OK. It never asks again.
+4. Click **Make default**.
+
+With cast-on-start on and no default TV chosen, a board that finds no
+Chromecast but exactly one Fire TV with debugging on picks it by itself, and
+waits up to ten minutes for someone to press OK on that prompt.
+
+Unlike a Chromecast, a Fire TV goes back to its home screen after it sleeps.
+So when the default TV is a Fire TV that has sat awake on its home screen for
+five minutes, the board opens the taps again. It never interrupts another
+app and never wakes a sleeping TV; untick *Bring the taps back* on the admin
+page to turn it off.
+
+The page opens in Silk, Fire TV's browser, which keeps an address bar on
+screen. If [Fully Kiosk Browser](https://www.fully-kiosk.com/) is installed on
+the Fire TV, the board uses it instead, which shows the page with no browser
+bars.
+
 ## One button to put it on the TV
 
-On the admin page, scan and click **Make default** next to your TV. Then any
-of these casts the board:
+On the admin page, scan (or find Fire TVs) and click **Make default** next to
+your TV. Then any of these puts the board on it:
 
 - Open `http://<host>:3000/cast.html` on a phone and press the big button.
   Add it to the home screen for a one-tap launcher.
@@ -296,6 +333,8 @@ settings are in `data/taps.json`. None of these files are committed.
 - `server.js` - Express server, state, API routes
 - `lib/brewfather.js` - Brewfather v2 client with caching and nutrition math
 - `lib/cast.js` - Chromecast discovery (mDNS) and DashCast launching
+- `lib/firetv.js` - Fire TV control over adb
+- `lib/netscan.js` - finds devices on the network by port (boards, Fire TVs)
 - `lib/extras.js` - scores and trivia for the spare tile
 - `lib/publish.js` - pushes the tap list to a GitHub repo
 - `public/index.html` - the board

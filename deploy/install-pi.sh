@@ -19,6 +19,12 @@ if [ -z "$NODE_BIN" ] || [ "$(node -p 'process.versions.node.split(".")[0]')" -l
 fi
 echo ">> Node $(node -v) at $NODE_BIN"
 
+# adb lets the board open the tap list on a Fire TV.
+if ! command -v adb >/dev/null; then
+  echo ">> Installing adb (for Fire TV)..."
+  $SUDO apt-get install -y -qq adb >/dev/null 2>&1 || { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq adb >/dev/null; } || echo "   (adb install failed; Fire TV support will be off)"
+fi
+
 cd "$APP_DIR"
 npm install --omit=dev --no-audit --no-fund --loglevel=error
 
